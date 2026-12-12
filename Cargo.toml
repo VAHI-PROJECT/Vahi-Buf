@@ -6,7 +6,7 @@ license-file = "LICENSE.md"
 description = "Bounded buffers and parsing primitives for safe untrusted-input handling in no_std and std contexts"
 repository = "https://github.com/skyious/vahi-buf"
 documentation = "https://docs.rs/vahi-buf"
-keywords = ["no-std", "bounded", "buffer", "security", "parsing", "embedded"]
+keywords = ["no-std", "bounded", "buffer", "security", "parsing"]
 categories = ["no-std", "parsing", "security"]
 exclude = ["Cargo.lock", "Cargo.toml.orig"]
 
