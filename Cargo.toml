@@ -1,0 +1,47 @@
+[package]
+name = "vahi-buf"
+version = "0.1.0-beta.1"
+edition = "2021"
+license-file = "LICENSE.md"
+description = "Bounded buffers and parsing primitives for safe untrusted-input handling in no_std and std contexts"
+repository = "https://github.com/skyious/vahi-buf"
+documentation = "https://docs.rs/vahi-buf"
+keywords = ["no-std", "bounded", "buffer", "security", "parsing", "embedded"]
+categories = ["no-std", "parsing", "security"]
+exclude = ["Cargo.lock", "Cargo.toml.orig"]
+
+[features]
+default = ["std"]
+std = []
+alloc = ["dep:alloc"]
+bitreader = []
+checksums = []
+proptest-support = ["dep:proptest"]
+kani = []
+# Enable nightly-only features (exact size hints, etc.)
+nightly = []
+
+[dependencies]
+# Zero mandatory deps; optional alloc for Vec/String support
+alloc = { version = "1", optional = true, package = "rustc-std-workspace-alloc" }
+# Proptest for property-based testing (optional, enabled via proptest-support feature)
+proptest = { version = "1.0", optional = true }
+
+[dev-dependencies]
+# For comparison benchmarks only
+byteorder = "1.5"
+scroll = "0.11"
+nom = { version = "7.1", default-features = false, features = ["alloc"] }
+postcard = { version = "1.0", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(kani)'] }
