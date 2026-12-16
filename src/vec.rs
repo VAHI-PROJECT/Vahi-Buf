@@ -510,6 +510,24 @@ impl<T, const N: usize> Default for BoundedVec<T, N> {
     }
 }
 
+impl<T: Clone, const N: usize> Clone for BoundedVec<T, N> {
+    fn clone(&self) -> Self {
+        let mut new = Self::new();
+        for item in self.iter() {
+            let _ = new.try_push(item.clone());
+        }
+        new
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq for BoundedVec<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq, const N: usize> Eq for BoundedVec<T, N> {}
+
 impl<T, const N: usize> core::ops::Deref for BoundedVec<T, N> {
     type Target = [T];
     fn deref(&self) -> &[T] {
@@ -767,6 +785,26 @@ impl<T> core::ops::DerefMut for BoundedVecDyn<T> {
         &mut self.vec
     }
 }
+
+#[cfg(feature = "alloc")]
+impl<T: Clone> Clone for BoundedVecDyn<T> {
+    fn clone(&self) -> Self {
+        Self {
+            vec: self.vec.clone(),
+            capacity: self.capacity,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: PartialEq> PartialEq for BoundedVecDyn<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.vec == other.vec
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: Eq> Eq for BoundedVecDyn<T> {}
 
 /// A UTF-8 string with a hard capacity bound known at compile time.
 ///
@@ -1038,6 +1076,12 @@ impl<const N: usize> PartialEq for BoundedString<N> {
 
 impl<const N: usize> Eq for BoundedString<N> {}
 
+impl<const N: usize> Clone for BoundedString<N> {
+    fn clone(&self) -> Self {
+        Self::from_str(self.as_str())
+    }
+}
+
 impl<const N: usize> PartialEq<str> for BoundedString<N> {
     fn eq(&self, other: &str) -> bool {
         self.as_str() == other
@@ -1300,6 +1344,13 @@ impl PartialEq for BoundedStringDyn {
 
 #[cfg(feature = "alloc")]
 impl Eq for BoundedStringDyn {}
+
+#[cfg(feature = "alloc")]
+impl Clone for BoundedStringDyn {
+    fn clone(&self) -> Self {
+        Self::from_str(self.as_str(), self.capacity())
+    }
+}
 
 #[cfg(feature = "alloc")]
 impl PartialEq<str> for BoundedStringDyn {

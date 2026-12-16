@@ -33,7 +33,7 @@ vahi-buf = { version = "0.1", features = ["std"] }
 > **Note**: The version badge above auto-updates from crates.io. For the latest version, check [crates.io/crates/vahi-buf](https://crates.io/crates/vahi-buf) or use `cargo search vahi-buf`.
 
 ```rust
-use vahi_buf::{BoundedReader, BoundedIter, ReadExactExt, limits};
+use vahi_buf::{BoundedReader, BoundedIter, ReadExactExt, limits, combinator::*};
 
 // Parse a length-prefixed array with hard bound
 let data = b"\x05\x00\x00\x00hello"; // u32 len=5 + 5 bytes
@@ -51,6 +51,11 @@ let mut iter = BoundedIter::new(data, limits::MAX_ITEMS_DEFAULT, |buf| {
 while let Some(entry) = iter.next()? {
     process(entry);
 }
+
+// Parse JSON with bounded depth and size
+let json = br#"{"users": [{"name": "Alice", "age": 30}, {"name": "Bob", "age": 25}]}"#;
+let (value, _rest) = parse_json::<64, 16>(json, 8).expect("valid JSON");
+assert!(matches!(value, JsonValue::Object(_)));
 ```
 
 ## Core Types
@@ -66,7 +71,45 @@ while let Some(entry) = iter.next()? {
 | `ReadExactExt` | Extension trait for exact reads with bounds |
 | `BitReader` | Bit-level parsing (requires `bitreader` feature) |
 | `Crc32c` / `Crc32` / `Crc64` / `Adler32` | Streaming checksums (requires `checksums` feature) |
-| `combinator` | Parser combinators (requires `alloc` for some) |
+| `combinator` | Parser combinators for structured formats |
+
+## Parser Combinators (in `combinator` module)
+
+The `combinator` module provides bounded parser combinators for common structured formats. All combinators enforce explicit bounds (max depth, max items, max string length) and work in `no_std` + `alloc` contexts.
+
+### Core Combinators
+- `escaped_string<const N>()` / `escaped_string_dyn()` — JSON/TOML/YAML string escaping (`\n`, `\t`, `\uXXXX`, `\u{XXXXXX}`)
+- `number_string<const N>()` / `number_string_dyn()` — Integers, floats, hex (`0x`), octal (`0o`), binary (`0b`), scientific notation
+- `identifier<const N>()` — Alphanumeric + underscore identifiers
+- `skip_ws()` / `skip_ws_and_comments()` — Whitespace and comment (`#`, `//`) skipping
+
+### JSON (`json_*` / `parse_json` / `JsonValue<N, M>` / `JsonValueDyn`)
+- `json_string()`, `json_number()`, `json_bool_or_null()` — Primitive parsers
+- `json_value(max_depth)` — Recursive value parser with depth limit
+- `parse_json(buf, max_depth)` — Top-level document parser
+- `JsonValue<N, M>` — Bounded enum: `Null`, `Bool`, `Number`, `String`, `Array`, `Object`
+
+### HTTP (`http_*`)
+- `http_request_line()`, `http_status_line()` — Request/status line parsers
+- `http_header()`, `http_headers(max_headers)` — Header parsers with folding support
+- `http_request()`, `http_response()` — Full request/response parsers
+- `http_chunked()` — Chunked transfer encoding parser
+
+### TOML (`toml_*` / `parse_toml` / `TomlValue<N, M>` / `TomlValueDyn`)
+- `toml_key()`, `toml_bare_key()`, `toml_dotted_key()` — Key parsers
+- `toml_value()` — Value parser (strings, numbers, booleans, arrays, inline tables, datetimes)
+- `toml_array()`, `toml_inline_table()` — Array and inline table parsers
+- `toml_table_header()` — `[table]`, `[table.sub]`, `[[array]]` headers
+- `parse_toml()` — Top-level document parser
+- `TomlValue<N, M>` — Bounded enum: `String`, `Integer`, `Float`, `Bool`, `Datetime`, `Array`, `InlineTable`
+
+### YAML (`yaml_*` / `parse_yaml` / `YamlValue<N, M>` / `YamlValueDyn`)
+- `yaml_scalar()` — Plain, single-quoted, double-quoted, literal (`|`), folded (`>`) scalars
+- `yaml_sequence()` — Block (`- item`) and flow (`[a, b]`) sequences
+- `yaml_mapping()` — Block (`key: value`) and flow (`{k: v}`) mappings
+- `yaml_tag()`, `yaml_anchor()`, `yaml_alias()` — Tag/anchor/alias parsers
+- `parse_yaml()` — Top-level document parser (auto-detects block mappings)
+- `YamlValue<N, M>` — Bounded enum: `Null`, `Bool`, `Integer`, `Float`, `String`, `Sequence`, `Mapping`
 
 ## Cargo Features
 

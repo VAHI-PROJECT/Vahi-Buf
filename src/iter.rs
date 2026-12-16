@@ -712,8 +712,8 @@ where
 pub mod combinator {
     use super::*;
     #[cfg(feature = "alloc")]
-    use crate::BoundedVecDyn;
-    use crate::BoundedVec;
+    use crate::{BoundedStringDyn, BoundedVecDyn};
+    use crate::{BoundedString, BoundedVec};
 
     /// Parse an exact number of bytes.
     pub fn take(n: usize) -> impl Fn(&[u8]) -> Option<(&[u8], &[u8])> {
@@ -965,6 +965,2113 @@ pub mod combinator {
     {
         move |buf| parser(buf).or(Some((T::default(), buf)))
     }
+
+    /// Parse an escaped string (JSON/TOML/YAML style).
+    ///
+    /// Handles common escape sequences: `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`,
+    /// Unicode escapes `\uXXXX` (4 hex digits), and TOML-style `\u{XXXXXX}` (1-6 hex digits).
+    ///
+    /// Returns the unescaped string as a `BoundedString` (requires knowing max output length
+    /// at compile time) or as a heap-allocated string when using `alloc` feature.
+    ///
+    /// # Arguments
+    /// - `quote`: The quote character that delimits the string (e.g., `b'"'` or `b'\''`)
+    /// - `max_len`: Maximum output length (after unescaping)
+    ///
+    /// # Example
+    /// ```
+    /// use vahi_buf::combinator::escaped_string;
+    /// use vahi_buf::BoundedString;
+    ///
+    /// let parser = escaped_string::<64>(b'"');
+    /// let input = br#""hello\nworld""#;
+    /// let result = parser(input);
+    /// assert!(result.is_some());
+    /// let (s, rest) = result.unwrap();
+    /// assert_eq!(s.as_str(), "hello\nworld");
+    /// assert_eq!(rest, b"");
+    /// ```
+    pub fn escaped_string<const N: usize>(quote: u8) -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+        move |buf| {
+            if buf.is_empty() || buf[0] != quote {
+                return None;
+            }
+            let mut buf = &buf[1..]; // skip opening quote
+            let mut out = BoundedString::<N>::new();
+
+            while let Some(&b) = buf.first() {
+                if b == quote {
+                    // Closing quote found
+                    buf = &buf[1..];
+                    return Some((out, buf));
+                }
+                if b == b'\\' {
+                    // Escape sequence
+                    buf = &buf[1..];
+                    let esc = buf.first().copied()?;
+                    buf = &buf[1..];
+                    let ch = match esc {
+                        b'"' => b'"',
+                        b'\\' => b'\\',
+                        b'/' => b'/',
+                        b'b' => b'\x08',
+                        b'f' => b'\x0C',
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'u' => {
+                            // \uXXXX - 4 hex digits
+                            if buf.len() < 4 { return None; }
+                            let hex = core::str::from_utf8(&buf[..4]).ok()?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            buf = &buf[4..];
+                            let ch = core::char::from_u32(code)?;
+                            // Encode as UTF-8
+                            let mut utf8 = [0u8; 4];
+                            let encoded = ch.encode_utf8(&mut utf8);
+                            out.try_push_str(encoded).ok()?;
+                            continue;
+                        }
+                        b'U' => {
+                            // TOML \u{XXXXXX} - 1-6 hex digits
+                            if buf.is_empty() || buf[0] != b'{' { return None; }
+                            buf = &buf[1..];
+                            let end = buf.iter().position(|&b| b == b'}')?;
+                            let hex = core::str::from_utf8(&buf[..end]).ok()?;
+                            if hex.len() > 6 { return None; }
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            buf = &buf[end + 1..];
+                            let ch = core::char::from_u32(code)?;
+                            let mut utf8 = [0u8; 4];
+                            let encoded = ch.encode_utf8(&mut utf8);
+                            out.try_push_str(encoded).ok()?;
+                            continue;
+                        }
+                        _ => return None, // Invalid escape
+                    };
+                    out.try_push_char(ch as char).ok()?;
+                } else {
+                    // Regular character
+                    out.try_push_char(b as char).ok()?;
+                    buf = &buf[1..];
+                }
+            }
+            None // No closing quote found
+        }
+    }
+
+    /// Parse an escaped string with dynamic capacity (requires `alloc` feature).
+    #[cfg(feature = "alloc")]
+    pub fn escaped_string_dyn(quote: u8, max_len: usize) -> impl Fn(&[u8]) -> Option<(BoundedStringDyn, &[u8])> {
+        move |buf| {
+            if buf.is_empty() || buf[0] != quote {
+                return None;
+            }
+            let mut buf = &buf[1..];
+            let mut out = BoundedStringDyn::new(max_len);
+
+            while let Some(&b) = buf.first() {
+                if b == quote {
+                    buf = &buf[1..];
+                    return Some((out, buf));
+                }
+                if b == b'\\' {
+                    buf = &buf[1..];
+                    let esc = buf.first().copied()?;
+                    buf = &buf[1..];
+                    let ch = match esc {
+                        b'"' => b'"',
+                        b'\\' => b'\\',
+                        b'/' => b'/',
+                        b'b' => b'\x08',
+                        b'f' => b'\x0C',
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'u' => {
+                            if buf.len() < 4 { return None; }
+                            let hex = core::str::from_utf8(&buf[..4]).ok()?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            buf = &buf[4..];
+                            let ch = core::char::from_u32(code)?;
+                            let mut utf8 = [0u8; 4];
+                            let encoded = ch.encode_utf8(&mut utf8);
+                            out.try_push_str(encoded).ok()?;
+                            continue;
+                        }
+                        b'U' => {
+                            if buf.is_empty() || buf[0] != b'{' { return None; }
+                            buf = &buf[1..];
+                            let end = buf.iter().position(|&b| b == b'}')?;
+                            let hex = core::str::from_utf8(&buf[..end]).ok()?;
+                            if hex.len() > 6 { return None; }
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            buf = &buf[end + 1..];
+                            let ch = core::char::from_u32(code)?;
+                            let mut utf8 = [0u8; 4];
+                            let encoded = ch.encode_utf8(&mut utf8);
+                            out.try_push_str(encoded).ok()?;
+                            continue;
+                        }
+                        _ => return None,
+                    };
+                    out.try_push_char(ch as char).ok()?;
+                } else {
+                    out.try_push_char(b as char).ok()?;
+                    buf = &buf[1..];
+                }
+            }
+            None
+        }
+    }
+
+    /// Parse a raw string (no escapes) up to a delimiter.
+    /// Useful for YAML literal/folded scalars or TOML multi-line basic strings.
+    pub fn raw_string<const N: usize>(delimiter: &'static [u8]) -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+        let delim_len = delimiter.len();
+        move |buf| {
+            let mut out = BoundedString::<N>::new();
+            let mut pos = 0;
+            while pos + delim_len <= buf.len() {
+                if &buf[pos..pos + delim_len] == delimiter {
+                    let content = &buf[..pos];
+                    out.try_push_str(core::str::from_utf8(content).ok()?).ok()?;
+                    return Some((out, &buf[pos + delim_len..]));
+                }
+                pos += 1;
+            }
+            None
+        }
+    }
+
+    /// Skip whitespace (space, tab, newline, carriage return).
+    pub fn skip_ws() -> impl Fn(&[u8]) -> Option<((), &[u8])> {
+        |mut buf| {
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                    buf = &buf[1..];
+                } else {
+                    break;
+                }
+            }
+            Some(((), buf))
+        }
+    }
+
+    /// Skip whitespace and/or line comments (starting with `#` or `//`).
+    pub fn skip_ws_and_comments() -> impl Fn(&[u8]) -> Option<((), &[u8])> {
+        |mut buf| {
+            loop {
+                let mut progressed = false;
+                // Skip whitespace
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                        buf = &buf[1..];
+                        progressed = true;
+                    } else {
+                        break;
+                    }
+                }
+                // Skip line comments
+                if buf.len() >= 2 && buf[0] == b'/' && buf[1] == b'/' {
+                    // // comment - skip to end of line
+                    buf = &buf[2..];
+                    while let Some(&b) = buf.first() {
+                        if b == b'\n' { break; }
+                        buf = &buf[1..];
+                    }
+                    progressed = true;
+                } else if buf.len() >= 1 && buf[0] == b'#' {
+                    // # comment - skip to end of line
+                    buf = &buf[1..];
+                    while let Some(&b) = buf.first() {
+                        if b == b'\n' { break; }
+                        buf = &buf[1..];
+                    }
+                    progressed = true;
+                }
+                if !progressed { break; }
+            }
+            Some(((), buf))
+        }
+    }
+
+    /// Parse an identifier (alphanumeric + underscore, starting with letter or underscore).
+    pub fn identifier<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+        |buf| {
+            let mut out = BoundedString::<N>::new();
+            let mut pos = 0;
+            let first = buf.first().copied()?;
+            if !first.is_ascii_alphabetic() && first != b'_' {
+                return None;
+            }
+            out.try_push_char(first as char).ok()?;
+            pos = 1;
+            while pos < buf.len() {
+                let b = buf[pos];
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    out.try_push_char(b as char).ok()?;
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            Some((out, &buf[pos..]))
+        }
+    }
+
+    /// Parse a number (integer, float, hex, octal, binary, scientific notation).
+    /// Returns the raw number string for the caller to parse further.
+    pub fn number_string<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+        |buf| {
+            let mut out = BoundedString::<N>::new();
+            let mut pos = 0;
+
+            // Optional sign
+            if pos < buf.len() && (buf[pos] == b'+' || buf[pos] == b'-') {
+                out.try_push_char(buf[pos] as char).ok()?;
+                pos += 1;
+            }
+
+            // Hex/octal/binary prefix
+            if pos + 1 < buf.len() && buf[pos] == b'0' {
+                match buf[pos + 1] {
+                    b'x' | b'X' => {
+                        out.try_push_str("0x").ok()?;
+                        pos += 2;
+                        while pos < buf.len() && buf[pos].is_ascii_hexdigit() {
+                            out.try_push_char(buf[pos] as char).ok()?;
+                            pos += 1;
+                        }
+                        if pos == 2 || (pos == 3 && buf[2] == b'0') { return None; } // Must have at least one hex digit
+                        return Some((out, &buf[pos..]));
+                    }
+                    b'o' | b'O' => {
+                        out.try_push_str("0o").ok()?;
+                        pos += 2;
+                        while pos < buf.len() && matches!(buf[pos], b'0'..=b'7') {
+                            out.try_push_char(buf[pos] as char).ok()?;
+                            pos += 1;
+                        }
+                        if pos == 2 { return None; }
+                        return Some((out, &buf[pos..]));
+                    }
+                    b'b' | b'B' => {
+                        out.try_push_str("0b").ok()?;
+                        pos += 2;
+                        while pos < buf.len() && matches!(buf[pos], b'0' | b'1') {
+                            out.try_push_char(buf[pos] as char).ok()?;
+                            pos += 1;
+                        }
+                        if pos == 2 { return None; }
+                        return Some((out, &buf[pos..]));
+                    }
+                    _ => {}
+                }
+            }
+
+            // Decimal digits
+            let mut has_digits = false;
+            while pos < buf.len() && buf[pos].is_ascii_digit() {
+                out.try_push_char(buf[pos] as char).ok()?;
+                pos += 1;
+                has_digits = true;
+            }
+
+            // Fractional part
+            if pos < buf.len() && buf[pos] == b'.' {
+                out.try_push_char('.').ok()?;
+                pos += 1;
+                while pos < buf.len() && buf[pos].is_ascii_digit() {
+                    out.try_push_char(buf[pos] as char).ok()?;
+                    pos += 1;
+                    has_digits = true;
+                }
+            }
+
+            // Exponent
+            if pos < buf.len() && (buf[pos] == b'e' || buf[pos] == b'E') {
+                out.try_push_char('e').ok()?;
+                pos += 1;
+                if pos < buf.len() && (buf[pos] == b'+' || buf[pos] == b'-') {
+                    out.try_push_char(buf[pos] as char).ok()?;
+                    pos += 1;
+                }
+                let mut exp_digits = false;
+                while pos < buf.len() && buf[pos].is_ascii_digit() {
+                    out.try_push_char(buf[pos] as char).ok()?;
+                    pos += 1;
+                    exp_digits = true;
+                }
+                if !exp_digits { return None; }
+            }
+
+            if !has_digits { return None; }
+            Some((out, &buf[pos..]))
+        }
+    }
+
+/// JSON value type using bounded collections.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonValue<const N: usize, const M: usize> {
+    /// JSON null value.
+    Null,
+    /// JSON boolean value.
+    Bool(bool),
+    /// JSON number stored as a string (to preserve precision).
+    Number(BoundedString<N>),
+    /// JSON string value.
+    String(BoundedString<N>),
+    /// JSON array value.
+    Array(BoundedVec<Box<JsonValue<N, M>>, M>),
+    /// JSON object value.
+    Object(BoundedVec<(BoundedString<N>, Box<JsonValue<N, M>>), M>),
+}
+
+impl<const N: usize, const M: usize> Default for JsonValue<N, M> {
+    fn default() -> Self {
+        JsonValue::Null
+    }
+}
+
+/// JSON value type with dynamic capacity (requires `alloc`).
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonValueDyn {
+    /// JSON null value.
+    Null,
+    /// JSON boolean value.
+    Bool(bool),
+    /// JSON number stored as a string (to preserve precision).
+    Number(BoundedStringDyn),
+    /// JSON string value.
+    String(BoundedStringDyn),
+    /// JSON array value.
+    Array(BoundedVecDyn<JsonValueDyn>),
+    /// JSON object value.
+    Object(BoundedVecDyn<(BoundedStringDyn, JsonValueDyn)>),
+}
+
+#[cfg(feature = "alloc")]
+impl Default for JsonValueDyn {
+    fn default() -> Self {
+        JsonValueDyn::Null
+    }
+}
+
+/// Parse a JSON string (double-quoted with escapes).
+pub fn json_string<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    escaped_string::<N>(b'"')
+}
+
+/// Parse a JSON string with dynamic capacity (requires `alloc`).
+#[cfg(feature = "alloc")]
+pub fn json_string_dyn(max_len: usize) -> impl Fn(&[u8]) -> Option<(BoundedStringDyn, &[u8])> {
+    escaped_string_dyn(b'"', max_len)
+}
+
+/// Parse a JSON number (delegates to number_string).
+pub fn json_number<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    number_string::<N>()
+}
+
+
+/// Parse JSON `true`, `false`, or `null`.
+pub fn json_bool_or_null<const N: usize>() -> impl Fn(&[u8]) -> Option<(JsonValue<N, 0>, &[u8])> {
+    |buf| {
+        if buf.len() >= 4 && &buf[..4] == b"true" {
+            return Some((JsonValue::Bool(true), &buf[4..]));
+        }
+        if buf.len() >= 5 && &buf[..5] == b"false" {
+            return Some((JsonValue::Bool(false), &buf[5..]));
+        }
+        if buf.len() >= 4 && &buf[..4] == b"null" {
+            return Some((JsonValue::Null, &buf[4..]));
+        }
+        None
+    }
+}
+
+/// Parse a JSON value (recursive, with depth limit).
+///
+/// # Arguments
+/// - `max_depth`: Maximum nesting depth for arrays/objects
+/// - `max_items`: Maximum items in arrays/objects
+/// - `max_str_len`: Maximum string length
+///
+/// Returns a parser that produces `JsonValue<N, M>` where N is max_str_len and M is max_items.
+pub fn json_value<const N: usize, const M: usize>(
+    max_depth: usize,
+) -> impl Fn(&[u8]) -> Option<(JsonValue<N, M>, &[u8])>
+{
+    // Use a recursive closure via a helper function
+    move |buf| {
+        fn parse_json_inner<const N: usize, const M: usize>(
+            buf: &[u8],
+            depth: usize,
+            max_depth: usize,
+        ) -> Option<(JsonValue<N, M>, &[u8])>
+        {
+            if depth > max_depth {
+                return None;
+            }
+
+            // Skip whitespace
+            let mut buf = buf;
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                    buf = &buf[1..];
+                } else {
+                    break;
+                }
+            }
+
+            if buf.is_empty() {
+                return None;
+            }
+
+            match buf[0] {
+                b'n' => {
+                    // null
+                    if buf.len() >= 4 && &buf[..4] == b"null" {
+                        Some((JsonValue::Null, &buf[4..]))
+                    } else {
+                        None
+                    }
+                }
+                b't' => {
+                    // true
+                    if buf.len() >= 4 && &buf[..4] == b"true" {
+                        Some((JsonValue::Bool(true), &buf[4..]))
+                    } else {
+                        None
+                    }
+                }
+                b'f' => {
+                    // false
+                    if buf.len() >= 5 && &buf[..5] == b"false" {
+                        Some((JsonValue::Bool(false), &buf[5..]))
+                    } else {
+                        None
+                    }
+                }
+                b'"' => {
+                    // String
+                    let parser = json_string::<N>();
+                    parser(buf).map(|(s, rest)| (JsonValue::String(s), rest))
+                }
+                b'[' => {
+                    // Array
+                    json_array_parser::<N, M>(depth + 1, max_depth)(buf)
+                }
+                b'{' => {
+                    // Object
+                    json_object_parser::<N, M>(depth + 1, max_depth)(buf)
+                }
+                b'-' | b'0'..=b'9' => {
+                    // Number
+                    let parser = json_number::<N>();
+                    parser(buf).map(|(n, rest)| (JsonValue::Number(n), rest))
+                }
+                _ => None,
+            }
+        }
+
+        parse_json_inner::<N, M>(buf, 0, max_depth)
+    }
+}
+
+/// JSON array parser (internal, takes current depth).
+fn json_array_parser<const N: usize, const M: usize>(
+    depth: usize,
+    max_depth: usize,
+) -> impl Fn(&[u8]) -> Option<(JsonValue<N, M>, &[u8])>
+{
+    move |buf| {
+        if buf.is_empty() || buf[0] != b'[' {
+            return None;
+        }
+        let mut buf = &buf[1..];
+        let mut arr = BoundedVec::<Box<JsonValue<N, M>>, M>::new();
+
+        // Skip whitespace
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                buf = &buf[1..];
+            } else {
+                break;
+            }
+        }
+
+        // Empty array
+        if buf.first() == Some(&b']') {
+            return Some((JsonValue::Array(arr), &buf[1..]));
+        }
+
+        // Parse elements
+        let value_parser = json_value::<N, M>(max_depth);
+        loop {
+            let (val, rest) = value_parser(buf)?;
+            arr.try_push(Box::new(val)).ok()?;
+            buf = rest;
+
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                    buf = &buf[1..];
+                } else {
+                    break;
+                }
+            }
+
+            if buf.first() == Some(&b']') {
+                return Some((JsonValue::Array(arr), &buf[1..]));
+            }
+            if buf.first() == Some(&b',') {
+                buf = &buf[1..];
+                // Skip whitespace after comma
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                        buf = &buf[1..];
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            return None;
+        }
+    }
+}
+
+/// JSON object parser (internal, takes current depth).
+fn json_object_parser<const N: usize, const M: usize>(
+    depth: usize,
+    max_depth: usize,
+) -> impl Fn(&[u8]) -> Option<(JsonValue<N, M>, &[u8])>
+{
+    move |buf| {
+        if buf.is_empty() || buf[0] != b'{' {
+            return None;
+        }
+        let mut buf = &buf[1..];
+        let mut obj = BoundedVec::<(BoundedString<N>, Box<JsonValue<N, M>>), M>::new();
+
+        // Skip whitespace
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                buf = &buf[1..];
+            } else {
+                break;
+            }
+        }
+
+        // Empty object
+        if buf.first() == Some(&b'}') {
+            return Some((JsonValue::Object(obj), &buf[1..]));
+        }
+
+        // Parse key-value pairs
+        let key_parser = json_string::<N>();
+        let value_parser = json_value::<N, M>(max_depth);
+
+        loop {
+            let (key, rest) = key_parser(buf)?;
+            buf = rest;
+
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                    buf = &buf[1..];
+                } else {
+                    break;
+                }
+            }
+
+            if buf.first() != Some(&b':') {
+                return None;
+            }
+            buf = &buf[1..];
+
+            // Skip whitespace after colon
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                    buf = &buf[1..];
+                } else {
+                    break;
+                }
+            }
+
+            let (val, rest) = value_parser(buf)?;
+            obj.try_push((key, Box::new(val))).ok()?;
+            buf = rest;
+
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                    buf = &buf[1..];
+                } else {
+                    break;
+                }
+            }
+
+            if buf.first() == Some(&b'}') {
+                return Some((JsonValue::Object(obj), &buf[1..]));
+            }
+            if buf.first() == Some(&b',') {
+                buf = &buf[1..];
+                // Skip whitespace after comma
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                        buf = &buf[1..];
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            return None;
+        }
+    }
+}
+
+/// Parse a complete JSON document.
+pub fn parse_json<const N: usize, const M: usize>(
+    buf: &[u8],
+    max_depth: usize,
+) -> Option<(JsonValue<N, M>, &[u8])> {
+    let parser = json_value::<N, M>(max_depth);
+    parser(buf)
+}
+
+/// Parse a JSON document with dynamic capacity (requires `alloc`).
+#[cfg(feature = "alloc")]
+pub fn parse_json_dyn(
+    buf: &[u8],
+    max_depth: usize,
+    max_str_len: usize,
+    max_items: usize,
+) -> Option<(JsonValueDyn, &[u8])> {
+    fn parse_json_dyn_inner(
+        buf: &[u8],
+        depth: usize,
+        max_depth: usize,
+        max_str_len: usize,
+        max_items: usize,
+    ) -> Option<(JsonValueDyn, &[u8])> {
+        if depth > max_depth {
+            return None;
+        }
+
+        let mut buf = buf;
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                buf = &buf[1..];
+            } else {
+                break;
+            }
+        }
+
+        if buf.is_empty() {
+            return None;
+        }
+
+        match buf[0] {
+            b'n' => {
+                if buf.len() >= 4 && &buf[..4] == b"null" {
+                    Some((JsonValueDyn::Null, &buf[4..]))
+                } else {
+                    None
+                }
+            }
+            b't' => {
+                if buf.len() >= 4 && &buf[..4] == b"true" {
+                    Some((JsonValueDyn::Bool(true), &buf[4..]))
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if buf.len() >= 5 && &buf[..5] == b"false" {
+                    Some((JsonValueDyn::Bool(false), &buf[5..]))
+                } else {
+                    None
+                }
+            }
+            b'"' => {
+                let parser = json_string_dyn(max_str_len);
+                parser(buf).map(|(s, rest)| (JsonValueDyn::String(s), rest))
+            }
+            b'[' => {
+                // Array
+                let mut buf = &buf[1..];
+                let mut arr = BoundedVecDyn::new(max_items);
+
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                        buf = &buf[1..];
+                    } else {
+                        break;
+                    }
+                }
+
+                if buf.first() == Some(&b']') {
+                    return Some((JsonValueDyn::Array(arr), &buf[1..]));
+                }
+
+                loop {
+                    let (val, rest) = parse_json_dyn_inner(buf, depth + 1, max_depth, max_str_len, max_items)?;
+                    arr.try_push(val).ok()?;
+                    buf = rest;
+
+                    while let Some(&b) = buf.first() {
+                        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                            buf = &buf[1..];
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if buf.first() == Some(&b']') {
+                        return Some((JsonValueDyn::Array(arr), &buf[1..]));
+                    }
+                    if buf.first() == Some(&b',') {
+                        buf = &buf[1..];
+                        while let Some(&b) = buf.first() {
+                            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                                buf = &buf[1..];
+                            } else {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    return None;
+                }
+            }
+            b'{' => {
+                // Object
+                let mut buf = &buf[1..];
+                let mut obj = BoundedVecDyn::new(max_items);
+
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                        buf = &buf[1..];
+                    } else {
+                        break;
+                    }
+                }
+
+                if buf.first() == Some(&b'}') {
+                    return Some((JsonValueDyn::Object(obj), &buf[1..]));
+                }
+
+                let key_parser = json_string_dyn(max_str_len);
+
+                loop {
+                    let (key, rest) = key_parser(buf)?;
+                    buf = rest;
+
+                    while let Some(&b) = buf.first() {
+                        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                            buf = &buf[1..];
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if buf.first() != Some(&b':') {
+                        return None;
+                    }
+                    buf = &buf[1..];
+
+                    while let Some(&b) = buf.first() {
+                        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                            buf = &buf[1..];
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let (val, rest) = parse_json_dyn_inner(buf, depth + 1, max_depth, max_str_len, max_items)?;
+                    obj.try_push((key, val)).ok()?;
+                    buf = rest;
+
+                    while let Some(&b) = buf.first() {
+                        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                            buf = &buf[1..];
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if buf.first() == Some(&b'}') {
+                        return Some((JsonValueDyn::Object(obj), &buf[1..]));
+                    }
+                    if buf.first() == Some(&b',') {
+                        buf = &buf[1..];
+                        while let Some(&b) = buf.first() {
+                            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                                buf = &buf[1..];
+                            } else {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    return None;
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let parser = number_string_dyn(max_str_len);
+                parser(buf).map(|(n, rest)| (JsonValueDyn::Number(n), rest))
+            }
+            _ => None,
+        }
+    }
+
+    parse_json_dyn_inner(buf, 0, max_depth, max_str_len, max_items)
+}
+
+/// Number string parser with dynamic capacity (requires `alloc`).
+#[cfg(feature = "alloc")]
+fn number_string_dyn(max_len: usize) -> impl Fn(&[u8]) -> Option<(BoundedStringDyn, &[u8])> {
+    move |buf| {
+        let mut out = BoundedStringDyn::new(max_len);
+        let mut pos = 0;
+
+        if pos < buf.len() && (buf[pos] == b'+' || buf[pos] == b'-') {
+            out.try_push_char(buf[pos] as char).ok()?;
+            pos += 1;
+        }
+
+        if pos + 1 < buf.len() && buf[pos] == b'0' {
+            match buf[pos + 1] {
+                b'x' | b'X' => {
+                    out.try_push_str("0x").ok()?;
+                    pos += 2;
+                    while pos < buf.len() && buf[pos].is_ascii_hexdigit() {
+                        out.try_push_char(buf[pos] as char).ok()?;
+                        pos += 1;
+                    }
+                    if pos == 2 || (pos == 3 && buf[2] == b'0') { return None; }
+                    return Some((out, &buf[pos..]));
+                }
+                b'o' | b'O' => {
+                    out.try_push_str("0o").ok()?;
+                    pos += 2;
+                    while pos < buf.len() && matches!(buf[pos], b'0'..=b'7') {
+                        out.try_push_char(buf[pos] as char).ok()?;
+                        pos += 1;
+                    }
+                    if pos == 2 { return None; }
+                    return Some((out, &buf[pos..]));
+                }
+                b'b' | b'B' => {
+                    out.try_push_str("0b").ok()?;
+                    pos += 2;
+                    while pos < buf.len() && matches!(buf[pos], b'0' | b'1') {
+                        out.try_push_char(buf[pos] as char).ok()?;
+                        pos += 1;
+                    }
+                    if pos == 2 { return None; }
+                    return Some((out, &buf[pos..]));
+                }
+                _ => {}
+            }
+        }
+
+        let mut has_digits = false;
+        while pos < buf.len() && buf[pos].is_ascii_digit() {
+            out.try_push_char(buf[pos] as char).ok()?;
+            pos += 1;
+            has_digits = true;
+        }
+
+        if pos < buf.len() && buf[pos] == b'.' {
+            out.try_push_char('.').ok()?;
+            pos += 1;
+            while pos < buf.len() && buf[pos].is_ascii_digit() {
+                out.try_push_char(buf[pos] as char).ok()?;
+                pos += 1;
+                has_digits = true;
+            }
+        }
+
+        if pos < buf.len() && (buf[pos] == b'e' || buf[pos] == b'E') {
+            out.try_push_char('e').ok()?;
+            pos += 1;
+            if pos < buf.len() && (buf[pos] == b'+' || buf[pos] == b'-') {
+                out.try_push_char(buf[pos] as char).ok()?;
+                pos += 1;
+            }
+            let mut exp_digits = false;
+            while pos < buf.len() && buf[pos].is_ascii_digit() {
+                out.try_push_char(buf[pos] as char).ok()?;
+                pos += 1;
+                exp_digits = true;
+            }
+            if !exp_digits { return None; }
+        }
+
+        if !has_digits { return None; }
+        Some((out, &buf[pos..]))
+    }
+}
+
+/// HTTP request line parser: METHOD /path HTTP/x.y
+pub fn http_request_line<const N: usize, const P: usize>(
+) -> impl Fn(&[u8]) -> Option<((BoundedString<N>, BoundedString<P>, u8, u8), &[u8])> {
+    |buf| {
+        // Parse method
+        let mut method = BoundedString::<N>::new();
+        let mut pos = 0;
+        while pos < buf.len() && buf[pos] != b' ' {
+            method.try_push_char(buf[pos] as char).ok()?;
+            pos += 1;
+        }
+        if pos >= buf.len() || buf[pos] != b' ' { return None; }
+        pos += 1; // skip space
+
+        // Parse path
+        let mut path = BoundedString::<P>::new();
+        while pos < buf.len() && buf[pos] != b' ' {
+            path.try_push_char(buf[pos] as char).ok()?;
+            pos += 1;
+        }
+        if pos >= buf.len() || buf[pos] != b' ' { return None; }
+        pos += 1; // skip space
+
+        // Parse HTTP version
+        if pos + 8 > buf.len() { return None; }
+        if &buf[pos..pos + 5] != b"HTTP/" { return None; }
+        pos += 5;
+        let major = buf[pos] as char;
+        if !major.is_ascii_digit() { return None; }
+        pos += 1;
+        if pos >= buf.len() || buf[pos] != b'.' { return None; }
+        pos += 1;
+        let minor = buf[pos] as char;
+        if !minor.is_ascii_digit() { return None; }
+        pos += 1;
+
+        // Expect CRLF
+        if pos + 1 >= buf.len() { return None; }
+        if buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+
+        Some(((method, path, major as u8 - b'0', minor as u8 - b'0'), &buf[pos..]))
+    }
+}
+
+/// HTTP status line parser: HTTP/x.y CODE REASON
+pub fn http_status_line<const P: usize>(
+) -> impl Fn(&[u8]) -> Option<((u8, u8, u16, BoundedString<P>), &[u8])> {
+    |buf| {
+        // Parse HTTP version
+        if buf.len() < 9 || &buf[..5] != b"HTTP/" { return None; }
+        let major = buf[5] as char;
+        if !major.is_ascii_digit() { return None; }
+        if buf[6] != b'.' { return None; }
+        let minor = buf[7] as char;
+        if !minor.is_ascii_digit() { return None; }
+        if buf[8] != b' ' { return None; }
+        let mut pos = 9;
+
+        // Parse status code (3 digits)
+        if pos + 3 > buf.len() { return None; }
+        let code_str = core::str::from_utf8(&buf[pos..pos + 3]).ok()?;
+        let code: u16 = code_str.parse().ok()?;
+        pos += 3;
+
+        if pos >= buf.len() || buf[pos] != b' ' { return None; }
+        pos += 1;
+
+        // Parse reason phrase
+        let mut reason = BoundedString::<P>::new();
+        while pos + 1 < buf.len() && !(buf[pos] == b'\r' && buf[pos + 1] == b'\n') {
+            reason.try_push_char(buf[pos] as char).ok()?;
+            pos += 1;
+        }
+        if pos + 1 >= buf.len() { return None; }
+        if buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        pos += 2;
+
+        Some(((major as u8 - b'0', minor as u8 - b'0', code, reason), &buf[pos..]))
+    }
+}
+
+/// HTTP header parser: Name: value (with line folding support)
+pub fn http_header<const N: usize, const V: usize>(
+) -> impl Fn(&[u8]) -> Option<((BoundedString<N>, BoundedString<V>), &[u8])> {
+    |buf| {
+        // Parse header name
+        let mut name = BoundedString::<N>::new();
+        let mut pos = 0;
+        while pos < buf.len() && buf[pos] != b':' {
+            let c = buf[pos] as char;
+            if !c.is_ascii_alphanumeric() && c != '-' && c != '_' { return None; }
+            name.try_push_char(c).ok()?;
+            pos += 1;
+        }
+        if pos >= buf.len() || buf[pos] != b':' { return None; }
+        pos += 1; // skip colon
+
+        // Skip optional whitespace
+        while pos < buf.len() && (buf[pos] == b' ' || buf[pos] == b'\t') {
+            pos += 1;
+        }
+
+        // Parse header value (with line folding)
+        let mut value = BoundedString::<V>::new();
+        while pos < buf.len() {
+            if pos + 1 < buf.len() && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+                // Check for line folding (next line starts with space or tab)
+                if pos + 3 < buf.len() && (buf[pos + 2] == b' ' || buf[pos + 2] == b'\t') {
+                    pos += 3; // skip CRLF + space/tab
+                    value.try_push_char(' ').ok()?; // replace with single space
+                    continue;
+                } else {
+                    // End of headers
+                    pos += 2;
+                    break;
+                }
+            }
+            value.try_push_char(buf[pos] as char).ok()?;
+            pos += 1;
+        }
+
+        Some(((name, value), &buf[pos..]))
+    }
+}
+
+/// HTTP headers parser (multiple headers)
+pub fn http_headers<const N: usize, const V: usize, const H: usize>(
+    max_headers: usize,
+) -> impl Fn(&[u8]) -> Option<(BoundedVec<(BoundedString<N>, BoundedString<V>), H>, &[u8])> {
+    let header_parser = http_header::<N, V>();
+    move |mut buf| {
+        let mut headers = BoundedVec::<(BoundedString<N>, BoundedString<V>), H>::new();
+        let mut count = 0;
+        while count < max_headers {
+            if buf.len() >= 2 && buf[0] == b'\r' && buf[1] == b'\n' {
+                // End of headers
+                buf = &buf[2..];
+                break;
+            }
+            let ((name, value), rest) = header_parser(buf)?;
+            headers.try_push((name, value)).ok()?;
+            buf = rest;
+            count += 1;
+        }
+        Some((headers, buf))
+    }
+}
+
+/// HTTP request parser (request line + headers)
+pub fn http_request<const MN: usize, const MP: usize, const HN: usize, const HV: usize, const HH: usize>(
+    max_headers: usize,
+) -> impl Fn(&[u8]) -> Option<((BoundedString<MN>, BoundedString<MP>, u8, u8, BoundedVec<(BoundedString<HN>, BoundedString<HV>), HH>), &[u8])> {
+    let request_line_parser = http_request_line::<MN, MP>();
+    let headers_parser = http_headers::<HN, HV, HH>(max_headers);
+    move |buf| {
+        let ((method, path, major, minor), rest) = request_line_parser(buf)?;
+        let (headers, rest) = headers_parser(rest)?;
+        Some(((method, path, major, minor, headers), rest))
+    }
+}
+
+/// HTTP response parser (status line + headers)
+pub fn http_response<const SP: usize, const HN: usize, const HV: usize, const HH: usize>(
+    max_headers: usize,
+) -> impl Fn(&[u8]) -> Option<((u8, u8, u16, BoundedString<SP>, BoundedVec<(BoundedString<HN>, BoundedString<HV>), HH>), &[u8])> {
+    let status_line_parser = http_status_line::<SP>();
+    let headers_parser = http_headers::<HN, HV, HH>(max_headers);
+    move |buf| {
+        let ((major, minor, code, reason), rest) = status_line_parser(buf)?;
+        let (headers, rest) = headers_parser(rest)?;
+        Some(((major, minor, code, reason, headers), rest))
+    }
+}
+
+/// Chunked transfer encoding parser
+pub fn http_chunked<const N: usize>(
+) -> impl Fn(&[u8]) -> Option<(BoundedVec<BoundedString<N>, N>, &[u8])> {
+    |mut buf| {
+        let mut chunks = BoundedVec::<BoundedString<N>, N>::new();
+        loop {
+            // Parse chunk size (hex)
+            let mut size_str = BoundedString::<16>::new();
+            let mut pos = 0;
+            while pos < buf.len() && buf[pos] != b'\r' {
+                let c = buf[pos] as char;
+                if !c.is_ascii_hexdigit() { return None; }
+                size_str.try_push_char(c).ok()?;
+                pos += 1;
+            }
+            if pos + 1 >= buf.len() { return None; }
+            if buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+
+            let size = usize::from_str_radix(size_str.as_str(), 16).ok()?;
+            if size == 0 {
+                // Last chunk
+                // Skip optional trailer headers (simplified - just skip to end)
+                while pos + 1 < buf.len() && !(buf[pos] == b'\r' && buf[pos + 1] == b'\n') {
+                    pos += 1;
+                }
+                if pos + 1 < buf.len() && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+                    pos += 2;
+                }
+                return Some((chunks, &buf[pos..]));
+            }
+
+            if pos + size > buf.len() { return None; }
+            let mut chunk_data = BoundedString::<N>::new();
+            chunk_data.try_push_str(core::str::from_utf8(&buf[pos..pos + size]).ok()?).ok()?;
+            chunks.try_push(chunk_data).ok()?;
+            pos += size;
+
+            if pos + 1 >= buf.len() { return None; }
+            if buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+            pos += 2;
+            buf = &buf[pos..];
+        }
+    }
+}
+
+/// TOML value type using bounded collections.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TomlValue<const N: usize, const M: usize> {
+    /// TOML string value.
+    String(BoundedString<N>),
+    /// TOML integer value.
+    Integer(i64),
+    /// TOML float value.
+    Float(f64),
+    /// TOML boolean value.
+    Bool(bool),
+    /// TOML datetime value (stored as string).
+    Datetime(BoundedString<N>),
+    /// TOML array value.
+    Array(BoundedVec<Box<TomlValue<N, M>>, M>),
+    /// TOML inline table value.
+    InlineTable(BoundedVec<(BoundedString<N>, Box<TomlValue<N, M>>), M>),
+}
+
+impl<const N: usize, const M: usize> Default for TomlValue<N, M> {
+    fn default() -> Self {
+        TomlValue::String(BoundedString::new())
+    }
+}
+
+/// TOML value type with dynamic capacity (requires `alloc`).
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum TomlValueDyn {
+    /// TOML string value.
+    String(BoundedStringDyn),
+    /// TOML integer value.
+    Integer(i64),
+    /// TOML float value.
+    Float(f64),
+    /// TOML boolean value.
+    Bool(bool),
+    /// TOML datetime value (stored as string).
+    Datetime(BoundedStringDyn),
+    /// TOML array value.
+    Array(BoundedVecDyn<TomlValueDyn>),
+    /// TOML inline table value.
+    InlineTable(BoundedVecDyn<(BoundedStringDyn, TomlValueDyn)>),
+}
+
+#[cfg(feature = "alloc")]
+impl Default for TomlValueDyn {
+    fn default() -> Self {
+        TomlValueDyn::String(BoundedStringDyn::new(0))
+    }
+}
+
+/// Parse a TOML bare key (alphanumeric, underscore, hyphen).
+pub fn toml_bare_key<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    |buf| {
+        let mut out = BoundedString::<N>::new();
+        let mut pos = 0;
+        if pos >= buf.len() { return None; }
+        let first = buf[pos] as char;
+        if !first.is_ascii_alphanumeric() && first != '_' && first != '-' { return None; }
+        out.try_push_char(first).ok()?;
+        pos += 1;
+        while pos < buf.len() {
+            let c = buf[pos] as char;
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                out.try_push_char(c).ok()?;
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        Some((out, &buf[pos..]))
+    }
+}
+
+/// Parse a TOML dotted key (bare key separated by dots).
+pub fn toml_dotted_key<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    |buf| {
+        let mut out = BoundedString::<N>::new();
+        let mut pos = 0;
+        loop {
+            let key_parser = toml_bare_key::<N>();
+            let (key, rest) = key_parser(&buf[pos..])?;
+            if out.len() > 0 {
+                out.try_push_char('.').ok()?;
+            }
+            out.try_push_str(key.as_str()).ok()?;
+            pos = buf.len() - rest.len();
+            if rest.is_empty() || rest[0] != b'.' {
+                break;
+            }
+            pos += 1; // skip dot
+        }
+        Some((out, &buf[pos..]))
+    }
+}
+
+/// Parse a TOML key (bare or quoted).
+pub fn toml_key<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    |buf| {
+        // Try quoted key first (basic string)
+        if !buf.is_empty() && buf[0] == b'"' {
+            let parser = escaped_string::<N>(b'"');
+            parser(buf).map(|(s, rest)| (s, rest))
+        } else {
+            // Bare key or dotted key
+            let parser = toml_dotted_key::<N>();
+            parser(buf)
+        }
+    }
+}
+
+/// Parse a TOML value (string, number, boolean, array, inline table, datetime).
+pub fn toml_value<const N: usize, const M: usize>(
+) -> impl Fn(&[u8]) -> Option<(TomlValue<N, M>, &[u8])>
+{
+    move |buf| {
+        // Skip whitespace
+        let mut buf = buf;
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+        }
+
+        if buf.is_empty() { return None; }
+
+        match buf[0] {
+            b'"' => {
+                // Basic string
+                let parser = escaped_string::<N>(b'"');
+                parser(buf).map(|(s, rest)| (TomlValue::String(s), rest))
+            }
+            b'\'' => {
+                // Literal string (no escapes)
+                let mut buf = &buf[1..];
+                let mut out = BoundedString::<N>::new();
+                let mut pos = 0;
+                while pos + 1 < buf.len() {
+                    if buf[pos] == b'\'' && buf[pos + 1] == b'\'' {
+                        // Escaped quote
+                        out.try_push_char('\'').ok()?;
+                        pos += 2;
+                    } else if buf[pos] == b'\'' {
+                        // End of string
+                        return Some((TomlValue::String(out), &buf[pos + 1..]));
+                    } else {
+                        out.try_push_char(buf[pos] as char).ok()?;
+                        pos += 1;
+                    }
+                }
+                None
+            }
+            b't' => {
+                // true
+                if buf.len() >= 4 && &buf[..4] == b"true" {
+                    Some((TomlValue::Bool(true), &buf[4..]))
+                } else { None }
+            }
+            b'f' => {
+                // false
+                if buf.len() >= 5 && &buf[..5] == b"false" {
+                    Some((TomlValue::Bool(false), &buf[5..]))
+                } else { None }
+            }
+            b'[' => {
+                // Array
+                toml_array_parser::<N, M>()(buf)
+            }
+            b'{' => {
+                // Inline table
+                toml_inline_table_parser::<N, M>()(buf)
+            }
+            b'-' | b'0'..=b'9' => {
+                // Number or datetime
+                toml_number_or_datetime::<N, M>()(buf)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// TOML array parser.
+pub fn toml_array_parser<const N: usize, const M: usize>(
+) -> impl Fn(&[u8]) -> Option<(TomlValue<N, M>, &[u8])>
+{
+    move |buf| {
+        if buf.is_empty() || buf[0] != b'[' { return None; }
+        let mut buf = &buf[1..];
+        let mut arr = BoundedVec::<Box<TomlValue<N, M>>, M>::new();
+
+        // Skip whitespace and newlines
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+        }
+
+        // Empty array
+        if buf.first() == Some(&b']') {
+            return Some((TomlValue::Array(arr), &buf[1..]));
+        }
+
+        let value_parser = toml_value::<N, M>();
+        loop {
+            let (val, rest) = value_parser(buf)?;
+            arr.try_push(Box::new(val)).ok()?;
+            buf = rest;
+
+            // Skip whitespace, newlines, and commas
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' {
+                    buf = &buf[1..];
+                } else {
+                    break;
+                }
+            }
+
+            if buf.first() == Some(&b']') {
+                return Some((TomlValue::Array(arr), &buf[1..]));
+            }
+        }
+    }
+}
+
+/// TOML inline table parser.
+pub fn toml_inline_table_parser<const N: usize, const M: usize>(
+) -> impl Fn(&[u8]) -> Option<(TomlValue<N, M>, &[u8])>
+{
+    move |buf| {
+        if buf.is_empty() || buf[0] != b'{' { return None; }
+        let mut buf = &buf[1..];
+        let mut table = BoundedVec::<(BoundedString<N>, Box<TomlValue<N, M>>), M>::new();
+
+        // Skip whitespace
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+        }
+
+        // Empty table
+        if buf.first() == Some(&b'}') {
+            return Some((TomlValue::InlineTable(table), &buf[1..]));
+        }
+
+        let key_parser = toml_bare_key::<N>();
+        let value_parser = toml_value::<N, M>();
+
+        loop {
+            let (key, rest) = key_parser(buf)?;
+            buf = rest;
+
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+            }
+
+            if buf.first() != Some(&b'=') { return None; }
+            buf = &buf[1..];
+
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+            }
+
+            let (val, rest) = value_parser(buf)?;
+            table.try_push((key, Box::new(val))).ok()?;
+            buf = rest;
+
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+            }
+
+            if buf.first() == Some(&b'}') {
+                return Some((TomlValue::InlineTable(table), &buf[1..]));
+            }
+            if buf.first() == Some(&b',') {
+                buf = &buf[1..];
+                // Skip whitespace after comma
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                continue;
+            }
+            return None;
+        }
+    }
+}
+
+/// Parse TOML number or datetime.
+pub fn toml_number_or_datetime<const N: usize, const M: usize>(
+) -> impl Fn(&[u8]) -> Option<(TomlValue<N, M>, &[u8])>
+{
+    move |buf| {
+        // Try to parse as number first
+        let num_parser = number_string::<N>();
+        let (num_str, rest) = num_parser(buf)?;
+
+        // Check if it's a datetime (contains 'T' or 'Z' or specific format)
+        let num_str_ref = num_str.as_str();
+        if num_str_ref.contains('T') || num_str_ref.contains('Z') || num_str_ref.contains(':') {
+            Some((TomlValue::Datetime(num_str), rest))
+        } else if num_str_ref.contains('.') || num_str_ref.contains('e') || num_str_ref.contains('E') {
+            // Float
+            let f: f64 = num_str_ref.parse().ok()?;
+            Some((TomlValue::Float(f), rest))
+        } else {
+            // Integer
+            let i: i64 = num_str_ref.parse().ok()?;
+            Some((TomlValue::Integer(i), rest))
+        }
+    }
+}
+
+/// Parse a TOML table header: [table], [table.sub], [[array]]
+pub fn toml_table_header<const N: usize>() -> impl Fn(&[u8]) -> Option<(bool, BoundedString<N>, &[u8])> {
+    |buf| {
+        if buf.is_empty() || buf[0] != b'[' { return None; }
+        let mut buf = &buf[1..];
+        let is_array = buf.first() == Some(&b'[');
+        if is_array { buf = &buf[1..]; }
+
+        let mut name = BoundedString::<N>::new();
+        while let Some(&b) = buf.first() {
+            if b == b']' { break; }
+            name.try_push_char(b as char).ok()?;
+            buf = &buf[1..];
+        }
+        if buf.is_empty() || buf[0] != b']' { return None; }
+        if is_array {
+            if buf.len() < 2 || buf[1] != b']' { return None; }
+            buf = &buf[2..];
+        } else {
+            buf = &buf[1..];
+        }
+
+        // Skip to end of line
+        while let Some(&b) = buf.first() {
+            if b == b'\n' { break; }
+            buf = &buf[1..];
+        }
+        if let Some(&b'\n') = buf.first() { buf = &buf[1..]; }
+
+        Some((is_array, name, buf))
+    }
+}
+
+/// Parse a complete TOML document.
+pub fn parse_toml<const N: usize, const M: usize>(
+    buf: &[u8],
+) -> Option<(BoundedVec<(BoundedString<N>, TomlValue<N, M>), M>, &[u8])> {
+    let mut buf = buf;
+    let mut table = BoundedVec::<(BoundedString<N>, TomlValue<N, M>), M>::new();
+
+    let key_parser = toml_key::<N>();
+    let value_parser = toml_value::<N, M>();
+
+    while !buf.is_empty() {
+        // Skip whitespace, comments, and newlines
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                buf = &buf[1..];
+            } else if b == b'#' {
+                // Skip comment
+                while let Some(&b) = buf.first() {
+                    if b == b'\n' { break; }
+                    buf = &buf[1..];
+                }
+            } else {
+                break;
+            }
+        }
+
+        if buf.is_empty() { break; }
+
+        // Check for table header
+        if buf[0] == b'[' {
+            // Table header - skip for now (simplified)
+            while let Some(&b) = buf.first() {
+                if b == b'\n' { break; }
+                buf = &buf[1..];
+            }
+            if let Some(&b'\n') = buf.first() { buf = &buf[1..]; }
+            continue;
+        }
+
+        // Parse key-value
+        let (key, rest) = key_parser(buf)?;
+        buf = rest;
+
+        // Skip whitespace
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+        }
+
+        if buf.first() != Some(&b'=') { return None; }
+        buf = &buf[1..];
+
+        // Skip whitespace
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+        }
+
+        let (val, rest) = value_parser(buf)?;
+        table.try_push((key, val)).ok()?;
+        buf = rest;
+
+        // Skip to end of line
+        while let Some(&b) = buf.first() {
+            if b == b'\n' { break; }
+            buf = &buf[1..];
+        }
+        if let Some(&b'\n') = buf.first() { buf = &buf[1..]; }
+    }
+
+    Some((table, buf))
+}
+
+/// YAML value type using bounded collections.
+#[derive(Debug, Clone, PartialEq)]
+pub enum YamlValue<const N: usize, const M: usize> {
+    /// YAML null value.
+    Null,
+    /// YAML boolean value.
+    Bool(bool),
+    /// YAML integer value.
+    Integer(i64),
+    /// YAML float value.
+    Float(f64),
+    /// YAML string value.
+    String(BoundedString<N>),
+    /// YAML sequence (array) value.
+    Sequence(BoundedVec<Box<YamlValue<N, M>>, M>),
+    /// YAML mapping (object) value.
+    Mapping(BoundedVec<(BoundedString<N>, Box<YamlValue<N, M>>), M>),
+}
+
+impl<const N: usize, const M: usize> Default for YamlValue<N, M> {
+    fn default() -> Self {
+        YamlValue::Null
+    }
+}
+
+/// YAML value type with dynamic capacity (requires `alloc`).
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum YamlValueDyn {
+    /// YAML null value.
+    Null,
+    /// YAML boolean value.
+    Bool(bool),
+    /// YAML integer value.
+    Integer(i64),
+    /// YAML float value.
+    Float(f64),
+    /// YAML string value.
+    String(BoundedStringDyn),
+    /// YAML sequence (array) value.
+    Sequence(BoundedVecDyn<YamlValueDyn>),
+    /// YAML mapping (object) value.
+    Mapping(BoundedVecDyn<(BoundedStringDyn, YamlValueDyn)>),
+}
+
+#[cfg(feature = "alloc")]
+impl Default for YamlValueDyn {
+    fn default() -> Self {
+        YamlValueDyn::Null
+    }
+}
+
+/// Parse a YAML scalar (plain, single-quoted, double-quoted, literal, folded).
+pub fn yaml_scalar<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    |buf| {
+        // Skip whitespace
+        let mut buf = buf;
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+        }
+
+        if buf.is_empty() { return None; }
+
+        match buf[0] {
+            b'\'' => {
+                // Single-quoted string
+                let mut buf = &buf[1..];
+                let mut out = BoundedString::<N>::new();
+                while let Some(&b) = buf.first() {
+                    if b == b'\'' {
+                        buf = &buf[1..];
+                        if let Some(&b'\'') = buf.first() {
+                            // Escaped quote
+                            out.try_push_char('\'').ok()?;
+                            buf = &buf[1..];
+                        } else {
+                            // End of string
+                            return Some((out, buf));
+                        }
+                    } else if b == b'\n' {
+                        // Newlines are preserved in single-quoted strings
+                        out.try_push_char('\n').ok()?;
+                        buf = &buf[1..];
+                    } else {
+                        out.try_push_char(b as char).ok()?;
+                        buf = &buf[1..];
+                    }
+                }
+                None
+            }
+            b'"' => {
+                // Double-quoted string (with escapes)
+                let parser = escaped_string::<N>(b'"');
+                parser(buf)
+            }
+            b'|' | b'>' => {
+                // Literal (|) or folded (>) block scalar
+                let is_literal = buf[0] == b'|';
+                let mut buf = &buf[1..];
+                
+                // Skip chomping indicator (+, -) and indentation
+                while let Some(&b) = buf.first() {
+                    if b == b'+' || b == b'-' || (b >= b'0' && b <= b'9') {
+                        buf = &buf[1..];
+                    } else if b == b' ' || b == b'\t' {
+                        buf = &buf[1..];
+                    } else {
+                        break;
+                    }
+                }
+                
+                if buf.first() != Some(&b'\n') { return None; }
+                buf = &buf[1..]; // skip newline
+                
+                let mut out = BoundedString::<N>::new();
+                while let Some(&b) = buf.first() {
+                    if b == b'\n' {
+                        if is_literal {
+                            out.try_push_char('\n').ok()?;
+                        } else {
+                            // Folded: replace single newline with space, keep double newlines
+                            let next = buf.get(1);
+                            if next == Some(&b'\n') {
+                                out.try_push_char('\n').ok()?;
+                                out.try_push_char('\n').ok()?;
+                                buf = &buf[2..];
+                                continue;
+                            } else {
+                                out.try_push_char(' ').ok()?;
+                            }
+                        }
+                        buf = &buf[1..];
+                    } else {
+                        out.try_push_char(b as char).ok()?;
+                        buf = &buf[1..];
+                    }
+                }
+                Some((out, buf))
+            }
+            _ => {
+                // Plain scalar (unquoted)
+                let mut out = BoundedString::<N>::new();
+                let mut pos = 0;
+                while pos < buf.len() {
+                    let b = buf[pos];
+                    // Plain scalars end at whitespace, colon, comma, brackets, etc.
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' 
+                        || b == b':' || b == b',' || b == b'[' || b == b']' 
+                        || b == b'{' || b == b'}' || b == b'#' || b == b'&' 
+                        || b == b'*' || b == b'!' || b == b'|' || b == b'>'
+                        || b == b'\'' || b == b'"' {
+                        break;
+                    }
+                    out.try_push_char(b as char).ok()?;
+                    pos += 1;
+                }
+                if out.len() == 0 { return None; }
+                Some((out, &buf[pos..]))
+            }
+        }
+    }
+}
+
+/// Parse a YAML sequence (block style with - or flow style with [a, b]).
+pub fn yaml_sequence<const N: usize, const M: usize>(
+) -> impl Fn(&[u8]) -> Option<(YamlValue<N, M>, &[u8])>
+{
+    move |buf| {
+        // Skip whitespace
+        let mut buf = buf;
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+        }
+
+        if buf.is_empty() { return None; }
+
+        if buf[0] == b'[' {
+            // Flow style sequence
+            let mut buf = &buf[1..];
+            let mut seq = BoundedVec::<Box<YamlValue<N, M>>, M>::new();
+            
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+            }
+            
+            if buf.first() == Some(&b']') {
+                return Some((YamlValue::Sequence(seq), &buf[1..]));
+            }
+            
+            let value_parser = yaml_value::<N, M>();
+            loop {
+                let (val, rest) = value_parser(buf)?;
+                seq.try_push(Box::new(val)).ok()?;
+                buf = rest;
+                
+                // Skip whitespace
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                
+                if buf.first() == Some(&b']') {
+                    return Some((YamlValue::Sequence(seq), &buf[1..]));
+                }
+                if buf.first() == Some(&b',') {
+                    buf = &buf[1..];
+                    // Skip whitespace after comma
+                    while let Some(&b) = buf.first() {
+                        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                    }
+                    continue;
+                }
+                return None;
+            }
+        } else if buf[0] == b'-' {
+            // Block style sequence
+            let mut seq = BoundedVec::<Box<YamlValue<N, M>>, M>::new();
+            
+            loop {
+                // Skip whitespace and newlines
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                
+                if buf.is_empty() || buf[0] != b'-' { break; }
+                buf = &buf[1..]; // skip '-'
+                
+                // Skip whitespace after '-'
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+                }
+                
+                let value_parser = yaml_value::<N, M>();
+                let (val, rest) = value_parser(buf)?;
+                seq.try_push(Box::new(val)).ok()?;
+                buf = rest;
+            }
+            
+            Some((YamlValue::Sequence(seq), buf))
+        } else {
+            None
+        }
+    }
+}
+
+/// Parse a YAML mapping (block style with key: value or flow style with {k: v}).
+pub fn yaml_mapping<const N: usize, const M: usize>(
+) -> impl Fn(&[u8]) -> Option<(YamlValue<N, M>, &[u8])>
+{
+    move |buf| {
+        // Skip whitespace
+        let mut buf = buf;
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+        }
+
+        if buf.is_empty() { return None; }
+
+        if buf[0] == b'{' {
+            // Flow style mapping
+            let mut buf = &buf[1..];
+            let mut map = BoundedVec::<(BoundedString<N>, Box<YamlValue<N, M>>), M>::new();
+            
+            // Skip whitespace
+            while let Some(&b) = buf.first() {
+                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+            }
+            
+            if buf.first() == Some(&b'}') {
+                return Some((YamlValue::Mapping(map), &buf[1..]));
+            }
+            
+            let key_parser = yaml_scalar::<N>();
+            let value_parser = yaml_value::<N, M>();
+            loop {
+                let (key, rest) = key_parser(buf)?;
+                buf = rest;
+                
+                // Skip whitespace
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                
+                if buf.first() != Some(&b':') { return None; }
+                buf = &buf[1..];
+                
+                // Skip whitespace after colon
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                
+                let (val, rest) = value_parser(buf)?;
+                map.try_push((key, Box::new(val))).ok()?;
+                buf = rest;
+                
+                // Skip whitespace
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                
+                if buf.first() == Some(&b'}') {
+                    return Some((YamlValue::Mapping(map), &buf[1..]));
+                }
+                if buf.first() == Some(&b',') {
+                    buf = &buf[1..];
+                    // Skip whitespace after comma
+                    while let Some(&b) = buf.first() {
+                        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                    }
+                    continue;
+                }
+                return None;
+            }
+        } else {
+            // Block style mapping
+            let mut map = BoundedVec::<(BoundedString<N>, Box<YamlValue<N, M>>), M>::new();
+            
+            loop {
+                // Skip whitespace and newlines
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                
+                if buf.is_empty() { break; }
+                
+                // Check for end of mapping (indentation decrease or document end)
+                // Simplified: just check if next non-whitespace is not a key
+                
+                let key_parser = yaml_scalar::<N>();
+                let (key, rest) = match key_parser(buf) {
+                    Some((k, r)) => (k, r),
+                    None => break,
+                };
+                buf = rest;
+                
+                // Skip whitespace
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+                }
+                
+                if buf.first() != Some(&b':') { return None; }
+                buf = &buf[1..];
+                
+                // Skip whitespace after colon
+                while let Some(&b) = buf.first() {
+                    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' { buf = &buf[1..]; } else { break; }
+                }
+                
+                let value_parser = yaml_value::<N, M>();
+                let (val, rest) = value_parser(buf)?;
+                map.try_push((key, Box::new(val))).ok()?;
+                buf = rest;
+            }
+            
+            Some((YamlValue::Mapping(map), buf))
+        }
+    }
+}
+
+/// Parse a YAML value (scalar, sequence, mapping).
+pub fn yaml_value<const N: usize, const M: usize>(
+) -> impl Fn(&[u8]) -> Option<(YamlValue<N, M>, &[u8])>
+{
+    move |buf| {
+        // Skip whitespace
+        let mut buf = buf;
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' { buf = &buf[1..]; } else { break; }
+        }
+
+        if buf.is_empty() { return None; }
+
+        match buf[0] {
+            b'n' => {
+                // null or ~
+                if buf.len() >= 4 && &buf[..4] == b"null" {
+                    Some((YamlValue::Null, &buf[4..]))
+                } else if buf.len() >= 1 && buf[0] == b'~' {
+                    Some((YamlValue::Null, &buf[1..]))
+                } else { None }
+            }
+            b't' => {
+                // true
+                if buf.len() >= 4 && &buf[..4] == b"true" {
+                    Some((YamlValue::Bool(true), &buf[4..]))
+                } else { None }
+            }
+            b'f' => {
+                // false
+                if buf.len() >= 5 && &buf[..5] == b"false" {
+                    Some((YamlValue::Bool(false), &buf[5..]))
+                } else { None }
+            }
+            b'\'' | b'"' | b'|' | b'>' => {
+                // String (single-quoted, double-quoted, literal, folded)
+                let parser = yaml_scalar::<N>();
+                parser(buf).map(|(s, rest)| (YamlValue::String(s), rest))
+            }
+            b'[' => {
+                // Flow sequence
+                yaml_sequence::<N, M>()(buf)
+            }
+            b'-' => {
+                // Block sequence
+                yaml_sequence::<N, M>()(buf)
+            }
+            b'{' => {
+                // Flow mapping
+                yaml_mapping::<N, M>()(buf)
+            }
+            _ => {
+                // Plain scalar (could be number, bool, null, or string)
+                // Try number first
+                if buf[0] == b'-' || (buf[0] >= b'0' && buf[0] <= b'9') {
+                    let num_parser = number_string::<N>();
+                    let (num_str, rest) = num_parser(buf)?;
+                    let num_str_ref = num_str.as_str();
+                    if num_str_ref.contains('.') || num_str_ref.contains('e') || num_str_ref.contains('E') {
+                        let f: f64 = num_str_ref.parse().ok()?;
+                        Some((YamlValue::Float(f), rest))
+                    } else {
+                        let i: i64 = num_str_ref.parse().ok()?;
+                        Some((YamlValue::Integer(i), rest))
+                    }
+                } else {
+                    // Plain string
+                    let parser = yaml_scalar::<N>();
+                    parser(buf).map(|(s, rest)| (YamlValue::String(s), rest))
+                }
+            }
+        }
+    }
+}
+
+/// Parse YAML tag (!tag, !!tag).
+pub fn yaml_tag<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    |buf| {
+        if buf.is_empty() || buf[0] != b'!' { return None; }
+        let mut buf = &buf[1..];
+        let mut out = BoundedString::<N>::new();
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' || b == b'[' || b == b']' || b == b'{' || b == b'}' {
+                break;
+            }
+            out.try_push_char(b as char).ok()?;
+            buf = &buf[1..];
+        }
+        Some((out, buf))
+    }
+}
+
+/// Parse YAML anchor (&anchor).
+pub fn yaml_anchor<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    |buf| {
+        if buf.is_empty() || buf[0] != b'&' { return None; }
+        let mut buf = &buf[1..];
+        let mut out = BoundedString::<N>::new();
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' || b == b'[' || b == b']' || b == b'{' || b == b'}' {
+                break;
+            }
+            out.try_push_char(b as char).ok()?;
+            buf = &buf[1..];
+        }
+        Some((out, buf))
+    }
+}
+
+/// Parse YAML alias (*alias).
+pub fn yaml_alias<const N: usize>() -> impl Fn(&[u8]) -> Option<(BoundedString<N>, &[u8])> {
+    |buf| {
+        if buf.is_empty() || buf[0] != b'*' { return None; }
+        let mut buf = &buf[1..];
+        let mut out = BoundedString::<N>::new();
+        while let Some(&b) = buf.first() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' || b == b'[' || b == b']' || b == b'{' || b == b'}' {
+                break;
+            }
+            out.try_push_char(b as char).ok()?;
+            buf = &buf[1..];
+        }
+        Some((out, buf))
+    }
+}
+
+/// Parse a complete YAML document.
+pub fn parse_yaml<const N: usize, const M: usize>(
+    buf: &[u8],
+) -> Option<(YamlValue<N, M>, &[u8])> {
+    // Skip leading whitespace and newlines
+    let mut buf = buf;
+    while let Some(&b) = buf.first() {
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            buf = &buf[1..];
+        } else {
+            break;
+        }
+    }
+
+    if buf.is_empty() {
+        return None;
+    }
+
+    // Check for top-level block mapping (key: value at start of document)
+    if buf.iter().position(|&b| b == b':').is_some() {
+        // Check if the first non-whitespace char looks like a key start
+        let first_non_ws = buf.iter().find(|&&b| b != b' ' && b != b'\t' && b != b'\n' && b != b'\r');
+        if let Some(&first) = first_non_ws {
+            // If it starts with a valid key character (alphanumeric, -, _, etc.) followed by colon
+            if (first.is_ascii_alphanumeric() || first == b'-' || first == b'_') {
+                return yaml_mapping::<N, M>()(buf);
+            }
+        }
+    }
+
+    let parser = yaml_value::<N, M>();
+    parser(buf)
+}
 }
 
 #[cfg(test)]
@@ -1127,5 +3234,58 @@ mod tests {
         let mut iter = BoundedIter::new(&data, 10, parser);
         assert!(iter.next_fixed_size::<4>().unwrap().is_some()); // reads 4 bytes
         assert!(iter.next_fixed_size::<4>().unwrap().is_none()); // only 2 bytes left
+    }
+
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn test_yaml_parsing() {
+        use crate::combinator::{parse_yaml, yaml_mapping, yaml_value, YamlValue};
+        
+        // Test 1: Simple mapping
+        let yaml1 = b"name: Alice\nage: 30";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml1).expect("Failed to parse simple YAML");
+        assert!(matches!(value, YamlValue::Mapping(_)));
+        
+        // Test 2: yaml_mapping directly
+        let yaml2 = b"name: Alice\nage: 30";
+        let parser = yaml_mapping::<64, 16>();
+        let (value, _rest) = parser(yaml2).expect("Failed to parse YAML mapping");
+        assert!(matches!(value, YamlValue::Mapping(_)));
+        
+        // Test 3: Flow mapping
+        let yaml4 = b"{name: Alice, age: 30}";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml4).expect("Failed to parse flow YAML");
+        assert!(matches!(value, YamlValue::Mapping(_)));
+        
+        // Test 5: Sequence
+        let yaml5 = b"[1, 2, 3]";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml5).expect("Failed to parse sequence");
+        assert!(matches!(value, YamlValue::Sequence(_)));
+        
+        // Test 6: Block sequence
+        let yaml6 = b"- a\n- b\n- c";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml6).expect("Failed to parse block sequence");
+        assert!(matches!(value, YamlValue::Sequence(_)));
+        
+        // Test 7: Scalar values
+        let yaml7 = b"hello";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml7).expect("Failed to parse scalar");
+        assert!(matches!(value, YamlValue::String(_)));
+        
+        let yaml8 = b"42";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml8).expect("Failed to parse integer");
+        assert!(matches!(value, YamlValue::Integer(42)));
+        
+        let yaml9 = b"3.14";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml9).expect("Failed to parse float");
+        assert!(matches!(value, YamlValue::Float(f) if (f - 3.14).abs() < 0.01));
+        
+        let yaml10 = b"true";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml10).expect("Failed to parse bool");
+        assert!(matches!(value, YamlValue::Bool(true)));
+        
+        let yaml11 = b"null";
+        let (value, _rest) = parse_yaml::<64, 16>(yaml11).expect("Failed to parse null");
+        assert!(matches!(value, YamlValue::Null));
     }
 }

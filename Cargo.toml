@@ -1,6 +1,6 @@
 [package]
 name = "vahi-buf"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 edition = "2021"
 license-file = "LICENSE.md"
 description = "Bounded buffers and parsing primitives for safe untrusted-input handling in no_std and std contexts"
@@ -34,6 +34,10 @@ scroll = "0.11"
 nom = { version = "7.1", default-features = false, features = ["alloc"] }
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", features = ["derive"] }
+criterion = "0.8.2"
+toml = "1.2.3"
+yaml-rust = "0.4.5"
+serde_json = "1.0.157"
 
 [profile.release]
 lto = true
@@ -45,3 +49,23 @@ overflow-checks = true
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ['cfg(kani)'] }
+
+[[bench]]
+name = "core_bench"
+harness = false
+
+[[bench]]
+name = "json_bench"
+harness = false
+
+[[bench]]
+name = "http_bench"
+harness = false
+
+[[bench]]
+name = "toml_bench"
+harness = false
+
+[[bench]]
+name = "yaml_bench"
+harness = false

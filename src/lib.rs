@@ -57,6 +57,7 @@ mod bitreader;
 mod checksum;
 mod error;
 mod iter;
+pub mod combinator_optimized;
 #[cfg(feature = "proptest-support")]
 mod proptest;
 
@@ -70,6 +71,66 @@ mod vec;
 pub use checksum::ChecksumExt;
 pub use error::{Error, ErrorPos, IntoBoundedError, Result};
 pub use iter::{combinator, fixed_size_parser, len_prefixed_parser, BoundedIter, BoundedIterExt, IterState, FixedSizeParseable};
+pub use iter::combinator::{
+    // Core combinators
+    escaped_string, raw_string, skip_ws, skip_ws_and_comments,
+    identifier, number_string,
+    // JSON
+    json_string, json_number, json_bool_or_null, json_value, parse_json,
+    JsonValue,
+    // HTTP
+    http_request_line, http_status_line, http_header, http_headers, http_request, http_response, http_chunked,
+    // TOML
+    toml_bare_key, toml_dotted_key, toml_key, toml_value, toml_array_parser, toml_inline_table_parser,
+    toml_number_or_datetime, toml_table_header, parse_toml,
+    TomlValue,
+    // YAML
+    yaml_scalar, yaml_sequence, yaml_mapping, yaml_value, yaml_tag, yaml_anchor, yaml_alias,
+    parse_yaml,
+    YamlValue,
+};
+
+pub use combinator_optimized::{
+    // Optimized core combinators
+    skip_whitespace, skip_whitespace_and_comments, escaped_string_opt, number_string_opt, identifier_opt,
+    // Primitive parsers (zero allocation)
+    take, tag_byte, tag, tag_opt, tag_fast, byte, le_u8, le_u16, le_u32, le_u64,
+    be_u16, be_u32, be_u64, leb128_u64,
+    // Combinators (no_std compatible)
+    map, and_then, or, many_array, length_prefixed_array,
+    // JSON optimized (arena-based)
+    json_string_opt, json_number_opt, json_atom_opt, parse_json_arena,
+    JsonValueArena, JsonAtom,
+    // Arena allocator
+    ParseArena,
+    // Lookup tables
+    WHITESPACE_TABLE, ESCAPE_TABLE, HEX_VAL_TABLE, NUMBER_START_TABLE,
+    IDENT_START_TABLE, IDENT_CONT_TABLE,
+};
+
+#[cfg(feature = "alloc")]
+pub use combinator_optimized::{
+    // Combinators (requires alloc for BoundedVecDyn)
+    many, length_prefixed,
+};
+
+#[cfg(feature = "alloc")]
+pub use iter::combinator::{
+    // Core combinators (alloc)
+    escaped_string_dyn,
+    // JSON (alloc)
+    json_string_dyn, parse_json_dyn,
+    JsonValueDyn,
+    // TOML (alloc)
+    TomlValueDyn,
+    // YAML (alloc)
+    YamlValueDyn,
+};
+
+#[cfg(feature = "alloc")]
+pub use combinator_optimized::{
+    JsonValueDynOpt, parse_json_dyn_opt,
+};
 pub use read_exact::ReadExactExt;
 pub use reader::{BoundedReader, BoundedReaderExt, Mark};
 #[cfg(feature = "alloc")]
